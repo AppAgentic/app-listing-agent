@@ -55,10 +55,12 @@ const KINDS: Record<VersionedKind, {
 
 // Versions in these states can't take edits and a new draft can't be opened
 // until review finishes.
-const IN_REVIEW_STATES = new Set(['WAITING_FOR_REVIEW', 'IN_REVIEW'])
+const IN_REVIEW_STATES = new Set(['READY_FOR_REVIEW', 'WAITING_FOR_REVIEW', 'IN_REVIEW'])
+const EDITABLE_STATES = new Set(['PREPARE_FOR_SUBMISSION', 'REJECTED', 'DEVELOPER_REJECTED'])
+const FINISHED_STATES = new Set(['APPROVED', 'ACCEPTED', 'REPLACED_WITH_NEW_VERSION'])
 
 export class VersionedMetadataError extends Error {
-  constructor(message: string, readonly code: 'VERSIONING_UNAVAILABLE' | 'IN_REVIEW' | 'REQUEST_FAILED') {
+  constructor(message: string, readonly code: 'IN_REVIEW' | 'REQUEST_FAILED') {
     super(message)
     this.name = 'VersionedMetadataError'
   }
@@ -93,17 +95,76 @@ async function readJson(response: Response, action: string): Promise<any> {
   return response.json()
 }
 
+/** Follow every page: Apple does not guarantee that the newest version is on page one. */
+async function listResources(request: AscRequest, url: string, action: string): Promise<any[]> {
+  const items: any[] = []
+  const seen = new Set<string>()
+  while (url) {
+    if (new URL(url).origin !== ASC_API || seen.has(url)) {
+      throw new VersionedMetadataError(`Invalid pagination link for ${action}`, 'REQUEST_FAILED')
+    }
+    seen.add(url)
+    const page = await readJson(await request('GET', url), action)
+    items.push(...(page.data || []))
+    url = page.links?.next ? new URL(page.links.next, url).href : ''
+  }
+  return items
+}
+
 export async function listVersions(request: AscRequest, kind: VersionedKind, parentId: string): Promise<MetadataVersion[]> {
-  const response = await request('GET', KINDS[kind].versionsUrl(parentId))
-  if (response.status === 404) return []
-  const data = await readJson(response, `List ${kind} versions`)
-  return (data.data || [])
-    .map((v: { id: string; attributes?: { version?: number; state?: string } }) => ({
-      id: v.id,
-      version: v.attributes?.version ?? 0,
-      state: v.attributes?.state ?? 'UNKNOWN',
-    }))
-    .sort((a: MetadataVersion, b: MetadataVersion) => b.version - a.version)
+  const items = await listResources(request, KINDS[kind].versionsUrl(parentId), `List ${kind} versions`)
+  return items.map(v => ({ id: v.id, version: v.attributes?.version ?? 0, state: v.attributes?.state ?? 'UNKNOWN' }))
+    .sort((a, b) => b.version - a.version)
+}
+
+function requireEditable(version: MetadataVersion, kind: VersionedKind): void {
+  if (EDITABLE_STATES.has(version.state)) return
+  throw new VersionedMetadataError(
+    `${kind} version ${version.version} is ${version.state}; edits require an editable draft`,
+    IN_REVIEW_STATES.has(version.state) ? 'IN_REVIEW' : 'REQUEST_FAILED',
+  )
+}
+
+/** Opens the first version or a new draft; never falls back to deprecated writes. */
+export async function ensureEditableVersion(
+  request: AscRequest, kind: VersionedKind, parentId: string,
+  current?: MetadataVersion,
+): Promise<MetadataVersion> {
+  const version = current ?? (await listVersions(request, kind, parentId))[0]
+  if (version && !FINISHED_STATES.has(version.state)) {
+    requireEditable(version, kind)
+    return version
+  }
+  const spec = KINDS[kind]
+  const response = await request('POST', `${ASC_API}/v1/${spec.versionType}`, {
+    data: {
+      type: spec.versionType,
+      relationships: { [spec.parentRelationship]: { data: { type: spec.parentType, id: parentId } } },
+    },
+  })
+  // A concurrent push may have opened the one allowed draft. Read it back
+  // instead of replaying the write or editing the approved metadata.
+  if (response.status === 409) {
+    const latest = (await listVersions(request, kind, parentId))[0]
+    if (latest && latest.id !== version?.id) {
+      requireEditable(latest, kind)
+      return latest
+    }
+  }
+  const created = await readJson(response, `Create ${kind} draft version`)
+  const draft = {
+    id: created.data.id,
+    version: created.data.attributes?.version ?? (version?.version ?? 0) + 1,
+    state: created.data.attributes?.state ?? 'PREPARE_FOR_SUBMISSION',
+  }
+  requireEditable(draft, kind)
+  return draft
+}
+
+export async function listLatestLocalizations(request: AscRequest, kind: VersionedKind, parentId: string) {
+  const version = (await listVersions(request, kind, parentId))[0]
+  if (!version) return []
+  return (await listVersionLocalizations(request, kind, version.id)).map(l => ({ ...l, state: version.state }))
 }
 
 export async function listVersionLocalizations(
@@ -111,8 +172,8 @@ export async function listVersionLocalizations(
   kind: VersionedKind,
   versionId: string,
 ): Promise<VersionedLocalization[]> {
-  const data = await readJson(await request('GET', KINDS[kind].versionLocalizationsUrl(versionId)), `List ${kind} version localizations`)
-  return (data.data || []).map((l: { id: string; attributes?: Record<string, string | null> }) => {
+  const items = await listResources(request, KINDS[kind].versionLocalizationsUrl(versionId), `List ${kind} version localizations`)
+  return items.map((l: { id: string; attributes?: Record<string, string | null> }) => {
     const { locale, ...attributes } = l.attributes ?? {}
     return { id: l.id, locale: locale ?? '', attributes }
   })
@@ -134,38 +195,17 @@ export async function upsertVersionedLocalization(
   attributes: Record<string, string | null>,
 ): Promise<UpsertResult> {
   const spec = KINDS[kind]
-  const versions = await listVersions(request, kind, parentId)
-  let version = versions[0]
-  if (!version) {
-    throw new VersionedMetadataError(`No metadata versions for ${kind} ${parentId}`, 'VERSIONING_UNAVAILABLE')
-  }
-  if (IN_REVIEW_STATES.has(version.state)) {
-    throw new VersionedMetadataError(
-      `${kind} ${parentId} version ${version.version} is ${version.state}; edits are possible once review finishes`,
-      'IN_REVIEW',
-    )
-  }
-
-  let localizations = await listVersionLocalizations(request, kind, version.id)
+  const latest = (await listVersions(request, kind, parentId))[0]
+  let version = latest
+  let localizations = version ? await listVersionLocalizations(request, kind, version.id) : []
   let existing = localizations.find(l => l.locale === locale)
-  let createdDraft = false
-
-  if (version.state === 'APPROVED') {
-    if (existing && matches(existing.attributes, attributes)) {
-      return { localization: existing, version, createdDraft: false, unchanged: true }
-    }
-    const created = await readJson(await request('POST', `${ASC_API}/v1/${spec.versionType}`, {
-      data: {
-        type: spec.versionType,
-        relationships: { [spec.parentRelationship]: { data: { type: spec.parentType, id: parentId } } },
-      },
-    }), `Create ${kind} draft version`)
-    version = {
-      id: created.data.id,
-      version: created.data.attributes?.version ?? version.version + 1,
-      state: created.data.attributes?.state ?? 'PREPARE_FOR_SUBMISSION',
-    }
-    createdDraft = true
+  // Matching text is safe even while review is in progress; don't open a draft.
+  if (existing && matches(existing.attributes, attributes)) {
+    return { localization: existing, version, createdDraft: false, unchanged: true }
+  }
+  version = await ensureEditableVersion(request, kind, parentId, version)
+  const createdDraft = version.id !== latest?.id
+  if (createdDraft) {
     localizations = await listVersionLocalizations(request, kind, version.id)
     existing = localizations.find(l => l.locale === locale)
   }
@@ -202,16 +242,63 @@ export async function upsertVersionedLocalization(
   }
 }
 
-/**
- * The v1 lists return both the approved and the draft localization for a
- * locale while a draft is open. Keep one per locale, preferring the draft
- * (the newest text).
- */
-export function preferDraftPerLocale<T extends { locale: string; state?: string | null }>(items: T[]): T[] {
-  const byLocale = new Map<string, T>()
-  for (const item of items) {
-    const current = byLocale.get(item.locale)
-    if (!current || (current.state === 'APPROVED' && item.state !== 'APPROVED')) byLocale.set(item.locale, item)
+export type ImageKind = Exclude<VersionedKind, 'subscriptionGroup'>
+
+function imageType(kind: ImageKind): string {
+  return kind === 'inAppPurchase' ? 'inAppPurchaseImages' : 'subscriptionImages'
+}
+
+export async function listVersionImages(request: AscRequest, kind: ImageKind, versionId: string) {
+  return listResources(request, `${ASC_API}/v1/${KINDS[kind].versionType}/${versionId}/images?limit=200`, `List ${kind} version images`)
+}
+
+export async function listLatestImages(request: AscRequest, kind: ImageKind, parentId: string) {
+  const version = (await listVersions(request, kind, parentId))[0]
+  return version ? listVersionImages(request, kind, version.id) : []
+}
+
+export async function deleteVersionImage(request: AscRequest, kind: ImageKind, imageId: string): Promise<void> {
+  const response = await request('DELETE', `${ASC_API}/v2/${imageType(kind)}/${imageId}`)
+  if (!response.ok && response.status !== 404) await readJson(response, `Delete ${kind} image`)
+}
+
+/** Replace only the draft's image. Never delete an approved version's image. */
+export async function uploadVersionImage(
+  request: AscRequest, kind: ImageKind, parentId: string,
+  image: { fileName: string; data: Buffer },
+): Promise<string> {
+  const version = await ensureEditableVersion(request, kind, parentId)
+  const existing = await listVersionImages(request, kind, version.id)
+  // Preserve the existing single-image replacement contract: extra images
+  // on the draft are not part of this request.
+  if (existing[0]) await deleteVersionImage(request, kind, existing[0].id)
+  const type = imageType(kind)
+  const created = await readJson(await request('POST', `${ASC_API}/v2/${type}`, {
+    data: {
+      type,
+      attributes: { fileName: image.fileName, fileSize: image.data.length },
+      relationships: { version: { data: { type: KINDS[kind].versionType, id: version.id } } },
+    },
+  }), `Reserve ${kind} image`)
+  const operations = created.data.attributes?.uploadOperations
+  if (!operations?.length) throw new VersionedMetadataError('No image upload operations returned', 'REQUEST_FAILED')
+  // Operations are chunks, not alternative upload destinations: upload all of them.
+  for (const op of operations) {
+    const offset = op.offset ?? 0
+    const length = op.length ?? image.data.length
+    if (!Number.isInteger(offset) || !Number.isInteger(length) || offset < 0 || length <= 0 || offset + length > image.data.length) {
+      throw new VersionedMetadataError('Invalid image upload range', 'REQUEST_FAILED')
+    }
+    const response = await fetch(op.url, {
+      method: op.method,
+      headers: Object.fromEntries((op.requestHeaders || []).map((h: { name: string; value: string }) => [h.name, h.value])),
+      body: new Uint8Array(image.data.subarray(offset, offset + length)),
+    })
+    if (!response.ok) throw new VersionedMetadataError(`Image upload failed (${response.status})`, 'REQUEST_FAILED')
   }
-  return [...byLocale.values()]
+  // v2 accepts only uploaded; sourceFileChecksum belonged to the old resource.
+  await readJson(await request('PATCH', `${ASC_API}/v2/${type}/${created.data.id}`, {
+    data: { type, id: created.data.id, attributes: { uploaded: true } },
+  }), `Commit ${kind} image`)
+  return created.data.id
 }

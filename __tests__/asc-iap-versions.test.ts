@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { preferDraftPerLocale, upsertVersionedLocalization, VersionedMetadataError } from '@/lib/services/asc-iap-versions'
+import { upsertVersionedLocalization } from '@/lib/services/asc-iap-versions'
 
 const ASC = 'https://api.appstoreconnect.apple.com'
 type Loc = { id: string; locale: string; name: string; description?: string }
@@ -25,7 +25,7 @@ function fakeAsc(initial: { versions: Array<{ id: string; version: number; state
     if (method === 'POST' && path === '/v1/subscriptionVersions') {
       if (versions.some(v => v.state !== 'APPROVED')) return json({ errors: [{ code: 'STATE_ERROR.ALREADY_EXISTS' }] }, 409)
       const latest = versions[0]
-      const draft = { id: `v${nextId++}`, version: latest.version + 1, state: 'PREPARE_FOR_SUBMISSION', locs: latest.locs.map(l => ({ ...l, id: `${l.id}-draft` })) }
+      const draft = { id: `v${nextId++}`, version: (latest?.version ?? 0) + 1, state: 'PREPARE_FOR_SUBMISSION', locs: (latest?.locs ?? []).map(l => ({ ...l, id: `${l.id}-draft` })) }
       versions.unshift(draft)
       return json({ data: { id: draft.id, attributes: { version: draft.version, state: draft.state } } }, 201)
     }
@@ -95,22 +95,11 @@ describe('upsertVersionedLocalization', () => {
       .rejects.toMatchObject({ code: 'IN_REVIEW' })
   })
 
-  it('reports versioning as unavailable when there are no versions', async () => {
+  it('creates the first version for a new product', async () => {
     const asc = fakeAsc({ versions: [] })
-    const error = await upsertVersionedLocalization(asc.request, 'subscription', 'sub1', 'en-US', { name: 'x' }).catch(e => e)
-    expect(error).toBeInstanceOf(VersionedMetadataError)
-    expect(error.code).toBe('VERSIONING_UNAVAILABLE')
-  })
-})
-
-describe('preferDraftPerLocale', () => {
-  it('keeps the draft when a locale has an approved and a draft localization', () => {
-    const items = [
-      { id: 'draft', locale: 'en-US', state: 'PREPARE_FOR_SUBMISSION' },
-      { id: 'approved', locale: 'en-US', state: 'APPROVED' },
-      { id: 'de', locale: 'de-DE', state: 'APPROVED' },
-    ]
-    expect(preferDraftPerLocale(items).map(i => i.id)).toEqual(['draft', 'de'])
-    expect(preferDraftPerLocale([items[1], items[0]]).map(i => i.id)).toEqual(['draft'])
+    const result = await upsertVersionedLocalization(asc.request, 'subscription', 'sub1', 'en-US', { name: 'x' })
+    expect(result.createdDraft).toBe(true)
+    expect(result.version.state).toBe('PREPARE_FOR_SUBMISSION')
+    expect(asc.calls.filter(c => !c.startsWith('GET'))).toEqual(['POST /v1/subscriptionVersions', 'POST /v2/subscriptionLocalizations'])
   })
 })

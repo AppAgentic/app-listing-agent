@@ -1,5 +1,5 @@
 import jwt from 'jsonwebtoken'
-import { preferDraftPerLocale, upsertVersionedLocalization, VersionedMetadataError, type VersionedKind } from './asc-iap-versions'
+import { listLatestLocalizations, listLatestImages, uploadVersionImage, deleteVersionImage, upsertVersionedLocalization, type VersionedKind } from './asc-iap-versions'
 import crypto from 'crypto'
 import { APPSTORE_LIMITS, RATE_LIMITS } from '../constants'
 import type { AppStoreVersionState, LocalizedMetadata } from '../firebase/firestore'
@@ -208,33 +208,17 @@ export class AppStoreHelper {
 
   /**
    * Writes one locale through the versioned IAP/subscription endpoints (API
-   * 4.4.1), opening a draft when the approved text changes. Returns null when
-   * versioning isn't available or fails unexpectedly, so the caller can use the
-   * v1 path; an item in review throws.
+   * 4.4.1), opening a draft when the approved text changes. Errors propagate
+   * without replaying the write through the deprecated endpoints.
    */
   private async upsertVersioned(
-    kind: VersionedKind,
-    parentId: string,
-    locale: string,
+    kind: VersionedKind, parentId: string, locale: string,
     attributes: Record<string, string | null>
-  ): Promise<{ id: string; attributes: Record<string, string | null>; state: string } | null> {
-    try {
-      const result = await upsertVersionedLocalization(
-        (method, url, body) => this.makeApiRequest(method, url, body),
-        kind,
-        parentId,
-        locale,
-        attributes
-      )
-      if (result.createdDraft) {
-        console.log(`[AppStore] Opened draft version ${result.version.version} for ${kind} ${parentId} (${locale})`)
-      }
-      return { id: result.localization.id, attributes: result.localization.attributes, state: result.version.state }
-    } catch (error) {
-      if (error instanceof VersionedMetadataError && error.code === 'IN_REVIEW') throw error
-      console.warn(`[AppStore] Versioned ${kind} localization failed, using v1:`, error instanceof Error ? error.message : error)
-      return null
-    }
+  ): Promise<{ id: string; attributes: Record<string, string | null>; state: string }> {
+    const result = await upsertVersionedLocalization(
+      (method, url, body) => this.makeApiRequest(method, url, body), kind, parentId, locale, attributes,
+    )
+    return { id: result.localization.id, attributes: result.localization.attributes, state: result.version.state }
   }
 
   private async makeApiRequest(
@@ -1673,75 +1657,15 @@ export class AppStoreHelper {
    * List localizations for an In-App Purchase
    */
   async listIAPLocalizations(iapId: string): Promise<IAPLocalizationInfo[]> {
-    // Try V2 endpoint first, then fall back to getting IAP with included localizations
-    const url = `https://api.appstoreconnect.apple.com/v2/inAppPurchases/${iapId}?include=inAppPurchaseLocalizations`
-    const response = await this.makeApiRequest('GET', url)
-
-    if (!response.ok) {
-      // If 404, IAP might not have localizations yet - return empty array
-      if (response.status === 404) {
-        console.warn(`No localizations found for IAP ${iapId}`)
-        return []
-      }
-      throw new Error(`Error listing IAP localizations: ${await response.text()}`)
-    }
-
-    const data = await response.json()
-
-    // Localizations are in the 'included' array when using ?include=
-    const items = (data.included || []).filter((item: { type: string }) =>
-      item.type === 'inAppPurchaseLocalizations'
-    ) as Array<{
-      id: string
-      attributes: {
-        locale: string
-        name: string
-        description: string
-        state: string
-      }
-    }>
-
-    return preferDraftPerLocale(items.map(item => ({
-      id: item.id,
-      locale: item.attributes.locale,
-      displayName: item.attributes.name,
-      description: item.attributes.description,
-      state: item.attributes.state,
-    })))
+    const items = await listLatestLocalizations((method, url, body) => this.makeApiRequest(method, url, body), 'inAppPurchase', iapId)
+    return items.map(l => ({ id: l.id, locale: l.locale, displayName: l.attributes.name ?? '', description: l.attributes.description ?? '', state: l.state }))
   }
 
   /**
-   * List localizations for an In-App Purchase (legacy method for compatibility)
+   * Alias for callers using the original direct-list method
    */
   async listIAPLocalizationsDirect(iapId: string): Promise<IAPLocalizationInfo[]> {
-    const url = `https://api.appstoreconnect.apple.com/v2/inAppPurchases/${iapId}/inAppPurchaseLocalizations`
-    const response = await this.makeApiRequest('GET', url)
-
-    if (!response.ok) {
-      if (response.status === 404) {
-        return []
-      }
-      throw new Error(`Error listing IAP localizations: ${await response.text()}`)
-    }
-
-    const data = await response.json()
-    const items = data.data as Array<{
-      id: string
-      attributes: {
-        locale: string
-        name: string
-        description: string
-        state: string
-      }
-    }>
-
-    return preferDraftPerLocale(items.map(item => ({
-      id: item.id,
-      locale: item.attributes.locale,
-      displayName: item.attributes.name,
-      description: item.attributes.description,
-      state: item.attributes.state,
-    })))
+    return this.listIAPLocalizations(iapId)
   }
 
   /**
@@ -1757,84 +1681,12 @@ export class AppStoreHelper {
     const description = params.description.substring(0, IAP_LIMITS.description)
 
     const versioned = await this.upsertVersioned('inAppPurchase', iapId, locale, { name: displayName, description })
-    if (versioned) {
-      return {
-        id: versioned.id,
-        locale,
-        displayName: versioned.attributes.name ?? displayName,
-        description: versioned.attributes.description ?? description,
-        state: versioned.state,
-      }
-    }
-
-    // v1 fallback (deprecated in API 4.4.1)
-    const existing = await this.listIAPLocalizations(iapId)
-    const localization = existing.find(l => l.locale === locale)
-
-    if (localization) {
-      // Update existing
-      const url = `https://api.appstoreconnect.apple.com/v1/inAppPurchaseLocalizations/${localization.id}`
-      const payload = {
-        data: {
-          type: 'inAppPurchaseLocalizations',
-          id: localization.id,
-          attributes: {
-            name: displayName,
-            description,
-          },
-        },
-      }
-
-      const response = await this.makeApiRequest('PATCH', url, payload)
-      if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`Error updating IAP localization: ${errorText}`)
-      }
-
-      const data = await response.json()
-      return {
-        id: data.data.id,
-        locale: data.data.attributes.locale,
-        displayName: data.data.attributes.name,
-        description: data.data.attributes.description,
-        state: data.data.attributes.state,
-      }
-    } else {
-      // Create new
-      const url = 'https://api.appstoreconnect.apple.com/v1/inAppPurchaseLocalizations'
-      const payload = {
-        data: {
-          type: 'inAppPurchaseLocalizations',
-          attributes: {
-            locale,
-            name: displayName,
-            description,
-          },
-          relationships: {
-            inAppPurchaseV2: {
-              data: {
-                type: 'inAppPurchases',
-                id: iapId,
-              },
-            },
-          },
-        },
-      }
-
-      const response = await this.makeApiRequest('POST', url, payload)
-      if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`Error creating IAP localization: ${errorText}`)
-      }
-
-      const data = await response.json()
-      return {
-        id: data.data.id,
-        locale: data.data.attributes.locale,
-        displayName: data.data.attributes.name,
-        description: data.data.attributes.description,
-        state: data.data.attributes.state,
-      }
+    return {
+      id: versioned.id,
+      locale,
+      displayName: versioned.attributes.name ?? displayName,
+      description: versioned.attributes.description ?? description,
+      state: versioned.state,
     }
   }
 
@@ -2077,31 +1929,8 @@ export class AppStoreHelper {
    * List subscription localizations
    */
   async listSubscriptionLocalizations(subscriptionId: string): Promise<IAPLocalizationInfo[]> {
-    const url = `https://api.appstoreconnect.apple.com/v1/subscriptions/${subscriptionId}/subscriptionLocalizations`
-    const response = await this.makeApiRequest('GET', url)
-
-    if (!response.ok) {
-      throw new Error(`Error listing subscription localizations: ${await response.text()}`)
-    }
-
-    const data = await response.json()
-    const items = data.data as Array<{
-      id: string
-      attributes: {
-        locale: string
-        name: string
-        description: string
-        state: string
-      }
-    }>
-
-    return preferDraftPerLocale(items.map(item => ({
-      id: item.id,
-      locale: item.attributes.locale,
-      displayName: item.attributes.name,
-      description: item.attributes.description,
-      state: item.attributes.state,
-    })))
+    const items = await listLatestLocalizations((method, url, body) => this.makeApiRequest(method, url, body), 'subscription', subscriptionId)
+    return items.map(l => ({ id: l.id, locale: l.locale, displayName: l.attributes.name ?? '', description: l.attributes.description ?? '', state: l.state }))
   }
 
   /**
@@ -2116,82 +1945,12 @@ export class AppStoreHelper {
     const description = params.description.substring(0, IAP_LIMITS.description)
 
     const versioned = await this.upsertVersioned('subscription', subscriptionId, locale, { name: displayName, description })
-    if (versioned) {
-      return {
-        id: versioned.id,
-        locale,
-        displayName: versioned.attributes.name ?? displayName,
-        description: versioned.attributes.description ?? description,
-        state: versioned.state,
-      }
-    }
-
-    // v1 fallback (deprecated in API 4.4.1)
-    const existing = await this.listSubscriptionLocalizations(subscriptionId)
-    const localization = existing.find(l => l.locale === locale)
-
-    if (localization) {
-      const url = `https://api.appstoreconnect.apple.com/v1/subscriptionLocalizations/${localization.id}`
-      const payload = {
-        data: {
-          type: 'subscriptionLocalizations',
-          id: localization.id,
-          attributes: {
-            name: displayName,
-            description,
-          },
-        },
-      }
-
-      const response = await this.makeApiRequest('PATCH', url, payload)
-      if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`Error updating subscription localization: ${errorText}`)
-      }
-
-      const data = await response.json()
-      return {
-        id: data.data.id,
-        locale: data.data.attributes.locale,
-        displayName: data.data.attributes.name,
-        description: data.data.attributes.description,
-        state: data.data.attributes.state,
-      }
-    } else {
-      const url = 'https://api.appstoreconnect.apple.com/v1/subscriptionLocalizations'
-      const payload = {
-        data: {
-          type: 'subscriptionLocalizations',
-          attributes: {
-            locale,
-            name: displayName,
-            description,
-          },
-          relationships: {
-            subscription: {
-              data: {
-                type: 'subscriptions',
-                id: subscriptionId,
-              },
-            },
-          },
-        },
-      }
-
-      const response = await this.makeApiRequest('POST', url, payload)
-      if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`Error creating subscription localization: ${errorText}`)
-      }
-
-      const data = await response.json()
-      return {
-        id: data.data.id,
-        locale: data.data.attributes.locale,
-        displayName: data.data.attributes.name,
-        description: data.data.attributes.description,
-        state: data.data.attributes.state,
-      }
+    return {
+      id: versioned.id,
+      locale,
+      displayName: versioned.attributes.name ?? displayName,
+      description: versioned.attributes.description ?? description,
+      state: versioned.state,
     }
   }
 
@@ -2203,40 +1962,10 @@ export class AppStoreHelper {
    * List localizations for a subscription group
    */
   async listSubscriptionGroupLocalizations(groupId: string): Promise<{
-    id: string
-    locale: string
-    name: string
-    customAppName: string | null
-    state: string
+    id: string; locale: string; name: string; customAppName: string | null; state: string
   }[]> {
-    const url = `https://api.appstoreconnect.apple.com/v1/subscriptionGroups/${groupId}/subscriptionGroupLocalizations`
-    const response = await this.makeApiRequest('GET', url)
-
-    if (!response.ok) {
-      if (response.status === 404) {
-        return []
-      }
-      throw new Error(`Error listing subscription group localizations: ${await response.text()}`)
-    }
-
-    const data = await response.json()
-    const items = data.data as Array<{
-      id: string
-      attributes: {
-        locale: string
-        name: string
-        customAppName: string | null
-        state: string
-      }
-    }>
-
-    return preferDraftPerLocale(items.map(item => ({
-      id: item.id,
-      locale: item.attributes.locale,
-      name: item.attributes.name,
-      customAppName: item.attributes.customAppName,
-      state: item.attributes.state,
-    })))
+    const items = await listLatestLocalizations((method, url, body) => this.makeApiRequest(method, url, body), 'subscriptionGroup', groupId)
+    return items.map(l => ({ id: l.id, locale: l.locale, name: l.attributes.name ?? '', customAppName: l.attributes.customAppName ?? null, state: l.state }))
   }
 
   /**
@@ -2260,84 +1989,12 @@ export class AppStoreHelper {
       name,
       ...(params.customAppName !== undefined ? { customAppName: params.customAppName } : {}),
     })
-    if (versioned) {
-      return {
-        id: versioned.id,
-        locale,
-        name: versioned.attributes.name ?? name,
-        customAppName: versioned.attributes.customAppName ?? null,
-        state: versioned.state,
-      }
-    }
-
-    // v1 fallback (deprecated in API 4.4.1)
-    const existing = await this.listSubscriptionGroupLocalizations(groupId)
-    const localization = existing.find(l => l.locale === locale)
-
-    if (localization) {
-      // Update existing
-      const url = `https://api.appstoreconnect.apple.com/v1/subscriptionGroupLocalizations/${localization.id}`
-      const payload = {
-        data: {
-          type: 'subscriptionGroupLocalizations',
-          id: localization.id,
-          attributes: {
-            name,
-            ...(params.customAppName !== undefined ? { customAppName: params.customAppName } : {}),
-          },
-        },
-      }
-
-      const response = await this.makeApiRequest('PATCH', url, payload)
-      if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`Error updating subscription group localization: ${errorText}`)
-      }
-
-      const data = await response.json()
-      return {
-        id: data.data.id,
-        locale: data.data.attributes.locale,
-        name: data.data.attributes.name,
-        customAppName: data.data.attributes.customAppName,
-        state: data.data.attributes.state,
-      }
-    } else {
-      // Create new
-      const url = 'https://api.appstoreconnect.apple.com/v1/subscriptionGroupLocalizations'
-      const payload = {
-        data: {
-          type: 'subscriptionGroupLocalizations',
-          attributes: {
-            locale,
-            name,
-            ...(params.customAppName ? { customAppName: params.customAppName } : {}),
-          },
-          relationships: {
-            subscriptionGroup: {
-              data: {
-                type: 'subscriptionGroups',
-                id: groupId,
-              },
-            },
-          },
-        },
-      }
-
-      const response = await this.makeApiRequest('POST', url, payload)
-      if (!response.ok) {
-        const errorText = await response.text()
-        throw new Error(`Error creating subscription group localization: ${errorText}`)
-      }
-
-      const data = await response.json()
-      return {
-        id: data.data.id,
-        locale: data.data.attributes.locale,
-        name: data.data.attributes.name,
-        customAppName: data.data.attributes.customAppName,
-        state: data.data.attributes.state,
-      }
+    return {
+      id: versioned.id,
+      locale,
+      name: versioned.attributes.name ?? name,
+      customAppName: versioned.attributes.customAppName ?? null,
+      state: versioned.state,
     }
   }
 
@@ -2345,7 +2002,7 @@ export class AppStoreHelper {
    * Delete a subscription group localization
    */
   async deleteSubscriptionGroupLocalization(localizationId: string): Promise<void> {
-    const url = `https://api.appstoreconnect.apple.com/v1/subscriptionGroupLocalizations/${localizationId}`
+    const url = `https://api.appstoreconnect.apple.com/v2/subscriptionGroupLocalizations/${localizationId}`
     const response = await this.makeApiRequest('DELETE', url)
 
     if (!response.ok && response.status !== 404) {
@@ -3667,38 +3324,12 @@ export class AppStoreHelper {
    * These are displayed on the App Store product page
    */
   async listIAPImages(iapId: string): Promise<SubscriptionImageInfo[]> {
-    await this.waitIfNeeded()
-
-    const url = `https://api.appstoreconnect.apple.com/v2/inAppPurchases/${iapId}/images`
-
-    try {
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${await this.getToken()}`,
-          'Content-Type': 'application/json',
-        },
-      })
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => null)
-        console.warn(`[AppStore] Failed to fetch IAP images: ${response.status}`, errorData)
-        return []
-      }
-
-      const data = await response.json()
-
-      return (data.data || []).map((img: any) => ({
-        id: img.id,
-        fileName: img.attributes?.fileName || 'image.png',
-        fileSize: img.attributes?.fileSize || 0,
-        assetToken: img.attributes?.assetToken || null,
-        imageAsset: img.attributes?.imageAsset || null,
-        assetDeliveryState: img.attributes?.assetDeliveryState || null,
-      }))
-    } catch (error) {
-      console.warn(`[AppStore] Error fetching IAP images for ${iapId}:`, error)
-      return []
-    }
+    const images = await listLatestImages((method, url, body) => this.makeApiRequest(method, url, body), 'inAppPurchase', iapId)
+    return images.map(img => ({
+      id: img.id, fileName: img.attributes?.fileName || 'image.png', fileSize: img.attributes?.fileSize || 0,
+      assetToken: img.attributes?.assetToken || null, imageAsset: img.attributes?.imageAsset || null,
+      assetDeliveryState: img.attributes?.assetDeliveryState || null,
+    }))
   }
 
   /**
@@ -3713,100 +3344,13 @@ export class AppStoreHelper {
    * Upload an IAP promotional image
    */
   async uploadIAPImage(
-    iapId: string,
-    image: { fileName: string; data: Buffer }
+    iapId: string, image: { fileName: string; data: Buffer }
   ): Promise<{ success: boolean; imageId?: string; error?: string }> {
     try {
-      // First, check if there's an existing image and delete it
-      const existing = await this.getIAPImage(iapId)
-      if (existing) {
-        await this.deleteIAPImage(existing.id)
-      }
-
-      // Create image reservation
-      const createUrl = 'https://api.appstoreconnect.apple.com/v1/inAppPurchaseImages'
-      const createPayload = {
-        data: {
-          type: 'inAppPurchaseImages',
-          attributes: {
-            fileName: image.fileName,
-            fileSize: image.data.length,
-          },
-          relationships: {
-            inAppPurchaseV2: {
-              data: {
-                type: 'inAppPurchases',
-                id: iapId,
-              },
-            },
-          },
-        },
-      }
-
-      const createResponse = await this.makeApiRequest('POST', createUrl, createPayload)
-      if (!createResponse.ok) {
-        const errorText = await createResponse.text()
-        return { success: false, error: `Failed to create image reservation: ${errorText}` }
-      }
-
-      const createData = await createResponse.json()
-      const imageId = createData.data.id
-      const uploadOperations = createData.data.attributes.uploadOperations
-
-      if (!uploadOperations || uploadOperations.length === 0) {
-        return { success: false, error: 'No upload operations returned' }
-      }
-
-      // Upload to S3/CDN
-      let uploadSuccess = false
-      for (const op of uploadOperations) {
-        const headers: Record<string, string> = {}
-        for (const h of op.requestHeaders) {
-          headers[h.name] = h.value
-        }
-
-        const uploadResponse = await fetch(op.url, {
-          method: op.method,
-          headers,
-          body: new Uint8Array(image.data),
-        })
-
-        if (uploadResponse.ok) {
-          uploadSuccess = true
-          break
-        }
-      }
-
-      if (!uploadSuccess) {
-        return { success: false, error: 'Failed to upload image to storage' }
-      }
-
-      // Commit the upload
-      const md5 = crypto.createHash('md5').update(image.data).digest('base64')
-      const commitUrl = `https://api.appstoreconnect.apple.com/v1/inAppPurchaseImages/${imageId}`
-      const commitPayload = {
-        data: {
-          type: 'inAppPurchaseImages',
-          id: imageId,
-          attributes: {
-            uploaded: true,
-            sourceFileChecksum: md5,
-          },
-        },
-      }
-
-      const commitResponse = await this.makeApiRequest('PATCH', commitUrl, commitPayload)
-      if (!commitResponse.ok) {
-        const errorText = await commitResponse.text()
-        return { success: false, error: `Failed to commit image: ${errorText}` }
-      }
-
+      const imageId = await uploadVersionImage((method, url, body) => this.makeApiRequest(method, url, body), 'inAppPurchase', iapId, image)
       return { success: true, imageId }
     } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Unknown error uploading image',
-      }
+      return { success: false, error: error instanceof Error ? error.message : 'Unknown error uploading image' }
     }
   }
 
@@ -3815,20 +3359,10 @@ export class AppStoreHelper {
    */
   async deleteIAPImage(imageId: string): Promise<{ success: boolean; error?: string }> {
     try {
-      const url = `https://api.appstoreconnect.apple.com/v1/inAppPurchaseImages/${imageId}`
-      const response = await this.makeApiRequest('DELETE', url)
-
-      if (!response.ok && response.status !== 404) {
-        const errorText = await response.text()
-        return { success: false, error: `Failed to delete image: ${errorText}` }
-      }
-
+      await deleteVersionImage((method, url, body) => this.makeApiRequest(method, url, body), 'inAppPurchase', imageId)
       return { success: true }
     } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Unknown error deleting image',
-      }
+      return { success: false, error: error instanceof Error ? error.message : 'Unknown error deleting image' }
     }
   }
 
@@ -3999,38 +3533,12 @@ export class AppStoreHelper {
    * that appear on the subscription management page in the App Store.
    */
   async listSubscriptionImages(subscriptionId: string): Promise<SubscriptionImageInfo[]> {
-    await this.waitIfNeeded()
-
-    const url = `https://api.appstoreconnect.apple.com/v1/subscriptions/${subscriptionId}/images`
-
-    try {
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${await this.getToken()}`,
-          'Content-Type': 'application/json',
-        },
-      })
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => null)
-        console.warn(`[AppStore] Failed to fetch subscription images: ${response.status}`, errorData)
-        return []
-      }
-
-      const data = await response.json()
-
-      return (data.data || []).map((img: any) => ({
-        id: img.id,
-        fileName: img.attributes?.fileName || 'image.png',
-        fileSize: img.attributes?.fileSize || 0,
-        assetToken: img.attributes?.assetToken || null,
-        imageAsset: img.attributes?.imageAsset || null,
-        assetDeliveryState: img.attributes?.assetDeliveryState || null,
-      }))
-    } catch (error) {
-      console.warn(`[AppStore] Error fetching subscription images for ${subscriptionId}:`, error)
-      return []
-    }
+    const images = await listLatestImages((method, url, body) => this.makeApiRequest(method, url, body), 'subscription', subscriptionId)
+    return images.map(img => ({
+      id: img.id, fileName: img.attributes?.fileName || 'image.png', fileSize: img.attributes?.fileSize || 0,
+      assetToken: img.attributes?.assetToken || null, imageAsset: img.attributes?.imageAsset || null,
+      assetDeliveryState: img.attributes?.assetDeliveryState || null,
+    }))
   }
 
   /**
@@ -4046,100 +3554,13 @@ export class AppStoreHelper {
    * Used for win-back offers, offer code redemptions, and App Store Promotion
    */
   async uploadSubscriptionImage(
-    subscriptionId: string,
-    image: { fileName: string; data: Buffer }
+    subscriptionId: string, image: { fileName: string; data: Buffer }
   ): Promise<{ success: boolean; imageId?: string; error?: string }> {
     try {
-      // First, check if there's an existing image and delete it
-      const existing = await this.getSubscriptionImage(subscriptionId)
-      if (existing) {
-        await this.deleteSubscriptionImage(existing.id)
-      }
-
-      // Create image reservation
-      const createUrl = 'https://api.appstoreconnect.apple.com/v1/subscriptionImages'
-      const createPayload = {
-        data: {
-          type: 'subscriptionImages',
-          attributes: {
-            fileName: image.fileName,
-            fileSize: image.data.length,
-          },
-          relationships: {
-            subscription: {
-              data: {
-                type: 'subscriptions',
-                id: subscriptionId,
-              },
-            },
-          },
-        },
-      }
-
-      const createResponse = await this.makeApiRequest('POST', createUrl, createPayload)
-      if (!createResponse.ok) {
-        const errorText = await createResponse.text()
-        return { success: false, error: `Failed to create image reservation: ${errorText}` }
-      }
-
-      const createData = await createResponse.json()
-      const imageId = createData.data.id
-      const uploadOperations = createData.data.attributes.uploadOperations
-
-      if (!uploadOperations || uploadOperations.length === 0) {
-        return { success: false, error: 'No upload operations returned' }
-      }
-
-      // Upload to S3/CDN
-      let uploadSuccess = false
-      for (const op of uploadOperations) {
-        const headers: Record<string, string> = {}
-        for (const h of op.requestHeaders) {
-          headers[h.name] = h.value
-        }
-
-        const uploadResponse = await fetch(op.url, {
-          method: op.method,
-          headers,
-          body: new Uint8Array(image.data),
-        })
-
-        if (uploadResponse.ok) {
-          uploadSuccess = true
-          break
-        }
-      }
-
-      if (!uploadSuccess) {
-        return { success: false, error: 'Failed to upload image to storage' }
-      }
-
-      // Commit the upload
-      const md5 = crypto.createHash('md5').update(image.data).digest('base64')
-      const commitUrl = `https://api.appstoreconnect.apple.com/v1/subscriptionImages/${imageId}`
-      const commitPayload = {
-        data: {
-          type: 'subscriptionImages',
-          id: imageId,
-          attributes: {
-            uploaded: true,
-            sourceFileChecksum: md5,
-          },
-        },
-      }
-
-      const commitResponse = await this.makeApiRequest('PATCH', commitUrl, commitPayload)
-      if (!commitResponse.ok) {
-        const errorText = await commitResponse.text()
-        return { success: false, error: `Failed to commit image: ${errorText}` }
-      }
-
+      const imageId = await uploadVersionImage((method, url, body) => this.makeApiRequest(method, url, body), 'subscription', subscriptionId, image)
       return { success: true, imageId }
     } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Unknown error uploading image',
-      }
+      return { success: false, error: error instanceof Error ? error.message : 'Unknown error uploading image' }
     }
   }
 
@@ -4148,20 +3569,10 @@ export class AppStoreHelper {
    */
   async deleteSubscriptionImage(imageId: string): Promise<{ success: boolean; error?: string }> {
     try {
-      const url = `https://api.appstoreconnect.apple.com/v1/subscriptionImages/${imageId}`
-      const response = await this.makeApiRequest('DELETE', url)
-
-      if (!response.ok && response.status !== 404) {
-        const errorText = await response.text()
-        return { success: false, error: `Failed to delete image: ${errorText}` }
-      }
-
+      await deleteVersionImage((method, url, body) => this.makeApiRequest(method, url, body), 'subscription', imageId)
       return { success: true }
     } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Unknown error deleting image',
-      }
+      return { success: false, error: error instanceof Error ? error.message : 'Unknown error deleting image' }
     }
   }
 
